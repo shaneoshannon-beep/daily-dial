@@ -1,0 +1,239 @@
+(function (global) {
+  function formatDateKey(date) {
+    return [
+      date.getFullYear(),
+      String(date.getMonth() + 1).padStart(2, "0"),
+      String(date.getDate()).padStart(2, "0")
+    ].join("-");
+  }
+
+  function parseDateKey(dateStr, hour = 12) {
+    const [year, month, day] = dateStr.split("-").map(Number);
+    return new Date(year, month - 1, day, hour, 0, 0, 0);
+  }
+
+  function shiftDateKey(dateStr, days) {
+    const date = parseDateKey(dateStr);
+    date.setDate(date.getDate() + days);
+    return formatDateKey(date);
+  }
+
+  function msUntilNextMidnight() {
+    const now = new Date();
+    const nextMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 1, 0);
+    return Math.max(1000, nextMidnight - now);
+  }
+
+  function countFilledMeals(meals) {
+    return (meals || []).filter(meal => meal && (meal.name || meal.protein || meal.carbs || meal.fats || meal.cals)).length;
+  }
+
+  function hasMeaningfulDayData(day, habits) {
+    if (!day) return false;
+    if (day.weight) return true;
+    if ((day.water || 0) > 0) return true;
+    if ((day.notes || "").trim()) return true;
+    if ((day.workout && day.workout.completed) || ((day.workout && day.workout.exercises) || []).length > 0) return true;
+    if (countFilledMeals(day.meals) > 0) return true;
+    if ((parseFloat(day.sleep && day.sleep.hours) || 0) > 0) return true;
+    return (habits || []).some(habit => day.habits && day.habits[habit.id]);
+  }
+
+  function buildBacklogDraft() {
+    return {
+      weight: "",
+      vibe: "5",
+      sleepHours: "",
+      sleepQuality: "5",
+      water: 0,
+      workout: false,
+      habits: {},
+      notes: ""
+    };
+  }
+
+  function clamp(value, min, max) {
+    return Math.max(min, Math.min(max, value));
+  }
+
+  function getMealTotals(day) {
+    return (day.meals || []).reduce((acc, meal) => ({
+      protein: acc.protein + (parseFloat(meal.protein) || 0),
+      carbs: acc.carbs + (parseFloat(meal.carbs) || 0),
+      fats: acc.fats + (parseFloat(meal.fats) || 0),
+      cals: acc.cals + (parseFloat(meal.cals) || 0)
+    }), { protein: 0, carbs: 0, fats: 0, cals: 0 });
+  }
+
+  function scoreSnapshot(day, context) {
+    const totals = getMealTotals(day);
+    const habitDone = (context.habits || []).filter(habit => day.habits && day.habits[habit.id]).length;
+    const habitRate = context.habits.length ? habitDone / context.habits.length : 0;
+    const sleepHours = parseFloat(day.sleep && day.sleep.hours) || 0;
+    const sleepQuality = parseFloat(day.sleep && day.sleep.quality) || 0;
+    const vibe = parseFloat(day.vibe) || 5;
+    const water = parseFloat(day.water) || 0;
+    const proteinTarget = context.targets.protein || 173;
+    const proteinRatio = clamp(totals.protein / proteinTarget, 0, 1);
+    const waterRatio = clamp(water / 4, 0, 1);
+    const sleepRatio = sleepHours <= 0 ? 0 : clamp(sleepHours / 8, 0, 1);
+    const qualityRatio = clamp(sleepQuality / 10, 0, 1);
+    const vibeRatio = clamp(vibe / 10, 0, 1);
+    const workoutDone = !!(day.workout && day.workout.completed);
+
+    let score = 0;
+    score += sleepRatio * 24;
+    score += qualityRatio * 11;
+    score += proteinRatio * 20;
+    score += waterRatio * 12;
+    score += vibeRatio * 15;
+    score += habitRate * 12;
+    score += workoutDone ? 6 : 0;
+
+    return Math.round(clamp(score, 0, 100));
+  }
+
+  function getReadinessReport({ day, history, macroTargets, habits }) {
+    const recentDays = [...history].sort((a, b) => a.date.localeCompare(b.date)).slice(-6);
+    const context = { targets: macroTargets || {}, habits: habits || [] };
+    const totals = getMealTotals(day);
+    const sleepHours = parseFloat(day.sleep && day.sleep.hours) || 0;
+    const sleepQuality = parseFloat(day.sleep && day.sleep.quality) || 0;
+    const vibe = parseFloat(day.vibe) || 5;
+    const habitDone = (habits || []).filter(habit => day.habits && day.habits[habit.id]).length;
+    const proteinRatio = clamp(totals.protein / Math.max(1, macroTargets.protein || 173), 0, 1);
+    const recentWorkouts = recentDays.filter(entry => entry.workout && entry.workout.completed).length;
+    const recentLogged = recentDays.filter(entry => entry.xpEarned > 0).length;
+
+    const sections = {
+      sleep: Math.round(clamp(((sleepHours / 8) * 0.7 + (sleepQuality / 10) * 0.3) * 100, 0, 100)),
+      fuel: Math.round(clamp((proteinRatio * 0.7 + clamp((day.water || 0) / 4, 0, 1) * 0.3) * 100, 0, 100)),
+      mental: Math.round(clamp(vibe / 10, 0, 1) * 100),
+      momentum: Math.round(clamp(((recentLogged / 6) * 0.5) + ((habitDone / Math.max(1, (habits || []).length)) * 0.5), 0, 1) * 100)
+    };
+
+    let score = Math.round(
+      sections.sleep * 0.34 +
+      sections.fuel * 0.25 +
+      sections.mental * 0.2 +
+      sections.momentum * 0.21
+    );
+
+    if (recentWorkouts >= 3 && sleepHours < 6.5) score -= 8;
+    if (recentWorkouts === 0 && sleepHours >= 7 && vibe >= 7) score += 4;
+    score = clamp(score, 0, 100);
+
+    const status = score >= 76 ? "ready" : score >= 58 ? "steady" : "recover";
+    const statusLabel = status === "ready" ? "Ready to push" : status === "steady" ? "Train with control" : "Recovery bias";
+
+    const trendSource = [...recentDays, day];
+    const trend = trendSource.map((entry, index) => ({
+      label: index === trendSource.length - 1 ? "Today" : parseDateKey(entry.date).toLocaleDateString("en-US", { weekday: "short" }),
+      value: scoreSnapshot(entry, context)
+    }));
+
+    return {
+      score,
+      status,
+      statusLabel,
+      sections,
+      trend,
+      summary: status === "ready"
+        ? "Sleep, mood, and fuel are lined up."
+        : status === "steady"
+          ? "Good enough to train, but not an all-out day."
+          : "Your body is asking for recovery support."
+    };
+  }
+
+  function getCoachingPrompts({ day, history, macroTargets, habits, readiness, streak, todayKey }) {
+    const prompts = [];
+    const totals = getMealTotals(day);
+    const proteinTarget = macroTargets.protein || 173;
+    const proteinLeft = Math.max(0, Math.round(proteinTarget - totals.protein));
+    const sleepHours = parseFloat(day.sleep && day.sleep.hours) || 0;
+    const yesterdayKey = shiftDateKey(todayKey, -1);
+    const yesterdayLogged = history.some(entry => entry.date === yesterdayKey);
+    const recentWorkouts = [...history].slice(-4).filter(entry => entry.workout && entry.workout.completed).length;
+
+    if (proteinLeft >= 30) {
+      prompts.push({
+        id: "protein",
+        title: "Protein is low",
+        body: `${proteinLeft}g left to your target. A shake, yogurt, or lean meal fixes it fast.`,
+        tone: "success",
+        action: "nutrition",
+        cta: "Open nutrition"
+      });
+    }
+
+    if (sleepHours > 0 && sleepHours < 6.5) {
+      prompts.push({
+        id: "sleep",
+        title: "Recovery is behind",
+        body: `Sleep came in at ${sleepHours.toFixed(1)}h. Keep intensity controlled or bias mobility today.`,
+        tone: "violet",
+        action: "today",
+        cta: "Review sleep"
+      });
+    }
+
+    if (readiness.status === "recover") {
+      prompts.push({
+        id: "recover",
+        title: "You are due for recovery",
+        body: `${readiness.statusLabel}. Prioritize hydration, protein, and lower-impact work before chasing volume.`,
+        tone: "warning",
+        action: "workout",
+        cta: "Open workout"
+      });
+    }
+
+    if (!yesterdayLogged && streak > 0) {
+      prompts.push({
+        id: "yesterday",
+        title: "Yesterday is still open",
+        body: "Log yesterday from the calendar if you actually trained or hit your habits. That protects your streak history.",
+        tone: "default",
+        action: "yesterday",
+        cta: "Log yesterday"
+      });
+    }
+
+    if (!(day.workout && day.workout.completed) && recentWorkouts <= 1) {
+      prompts.push({
+        id: "session",
+        title: "Training momentum is low",
+        body: "You have not logged much recent training. Even one clean session today gets momentum back.",
+        tone: "danger",
+        action: "workout",
+        cta: "Load workout"
+      });
+    }
+
+    if ((day.water || 0) < 3) {
+      prompts.push({
+        id: "water",
+        title: "Hydration is dragging",
+        body: `${4 - (day.water || 0)}L to target. Water is the easiest readiness win left today.`,
+        tone: "default",
+        action: "today",
+        cta: "Update today"
+      });
+    }
+
+    return prompts.slice(0, 4);
+  }
+
+  global.DailyDialUtils = {
+    formatDateKey,
+    parseDateKey,
+    shiftDateKey,
+    msUntilNextMidnight,
+    countFilledMeals,
+    hasMeaningfulDayData,
+    buildBacklogDraft,
+    getReadinessReport,
+    getCoachingPrompts
+  };
+})(window);
